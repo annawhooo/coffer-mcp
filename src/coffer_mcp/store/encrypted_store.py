@@ -35,7 +35,9 @@ class CredentialEntry:
     """A single stored credential (plaintext representation)."""
 
     alias: str
-    auth_type: str  # "bearer_token", "basic_auth", "api_key_header", "web_login"
+    # "bearer_token", "basic_auth", "api_key_header", "web_login",
+    # "oauth2_client_credentials", or "exec_env" (exec-only; env-var injection)
+    auth_type: str
     username: str = ""
     secret: str = ""  # password, token, or API key — never returned to the LLM
     allowed_urls: list[str] = field(default_factory=list)

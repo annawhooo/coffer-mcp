@@ -175,6 +175,7 @@ See [SECURITY.md](SECURITY.md) for the full threat model.
 | `api_key_header` | APIs with custom API key headers | Injects custom header with key |
 | `web_login` | Websites with form-based login | Browser automation via Playwright |
 | `oauth2_client_credentials` | OAuth2 APIs (ServiceNow, etc.) | Auto-fetches and caches tokens |
+| `exec_env` | Non-HTTP secrets consumed by scripts (SMTP app passwords, DB passwords) | Exec-only: injected as `COFFER_USERNAME` / `COFFER_SECRET` env vars into allowlisted commands; HTTP and browser tools reject it |
 
 ### OAuth2 client_credentials format
 

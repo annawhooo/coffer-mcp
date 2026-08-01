@@ -178,7 +178,19 @@ async def vault_test(
                 **error_response(HTTP_REQUEST_FAILED, f"OAuth2 token fetch failed: {e}"),
                 "test": "FAIL",
             }
-    elif entry.auth_type == "web_login":
+    else:
+        # Fail closed: web_login, exec_env, and any unknown type must not
+        # fall through to an unauthenticated HTTP request — a no-auth 200
+        # would report PASS for a credential this test never exercised.
+        if entry.auth_type == "web_login":
+            hint = "Use coffer_web_login to test browser-based credentials."
+        elif entry.auth_type == "exec_env":
+            hint = (
+                "This credential is exec-only (env-var injection); verify it by "
+                "running its allowlisted command via coffer_exec or `coffer exec`."
+            )
+        else:
+            hint = "This auth type cannot be tested with an HTTP request."
         audit.log(
             "credential.test",
             alias,
@@ -187,8 +199,7 @@ async def vault_test(
         )
         return error_response(
             CREDENTIAL_WRONG_TYPE,
-            f"Credential '{alias}' is type 'web_login'. "
-            "Use coffer_web_login to test browser-based credentials.",
+            f"Credential '{alias}' is type '{entry.auth_type}'. {hint}",
         )
 
     # Make the test request

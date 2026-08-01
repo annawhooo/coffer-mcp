@@ -118,6 +118,7 @@ def init():
             "api_key_header",
             "web_login",
             "oauth2_client_credentials",
+            "exec_env",
         ]
     ),
     prompt="Authentication type",
@@ -184,11 +185,24 @@ def add(alias, auth_type, username, description, allowed_urls, allowed_methods, 
     \b
     web_login          username: login username
                        secret:   login password
+    \b
+    exec_env           username: COFFER_USERNAME value (may be blank)
+                       secret:   COFFER_SECRET value
+                                 Exec-only: injected as environment variables
+                                 into commands allowlisted with allow-command.
+                                 HTTP and browser tools reject this type, so
+                                 use it for SMTP app passwords, database
+                                 passwords, and other non-HTTP secrets that
+                                 scripts consume.
 
     \b
     Examples:
       coffer add --alias gh --auth-type bearer_token \\
         --allowed-urls 'https://api.github.com/*' --allowed-methods GET,POST
+    \b
+      coffer add --alias digest-mailer --auth-type exec_env \\
+        --username me@gmail.com --description 'gmail app password for digests'
+        (then: coffer allow-command digest-mailer --argv-json '[...]')
     \b
       coffer add --alias ot-uat --auth-type oauth2_client_credentials \\
         --username 'CLIENT_ID|CLIENT_SECRET' --allowed-urls 'https://uat.onetrust.com/*'

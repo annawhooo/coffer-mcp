@@ -17,6 +17,7 @@ from coffer_mcp.audit import AuditLogger
 from coffer_mcp.errors import (
     CREDENTIAL_EXPIRED,
     CREDENTIAL_NOT_FOUND,
+    CREDENTIAL_WRONG_TYPE,
     HEADER_BLOCKED,
     HTTP_REQUEST_FAILED,
     INVALID_HTTP_METHOD,
@@ -40,6 +41,10 @@ from coffer_mcp.security import (
     validate_oauth2_secret,
 )
 from coffer_mcp.store import EncryptedStore
+
+# Auth types this tool can deliver over HTTP. Anything else (web_login,
+# exec_env, future types) must be rejected before a request is built.
+HTTP_AUTH_TYPES = ("bearer_token", "basic_auth", "api_key_header", "oauth2_client_credentials")
 
 
 async def vault_http_request(
@@ -137,6 +142,36 @@ async def vault_http_request(
         )
 
     # 5. Build the request with injected auth
+    #
+    # Fail closed on non-HTTP auth types BEFORE any request is made. Without
+    # this, a web_login or exec_env credential fell through the elif chain
+    # below and the request went out with NO auth headers at all — the
+    # caller got a response that looked like a legitimate authenticated
+    # call. Silent no-auth is worse than an error.
+    if entry.auth_type not in HTTP_AUTH_TYPES:
+        if entry.auth_type == "web_login":
+            hint = "Use coffer_web_login / coffer_web_fetch for browser-based credentials."
+        elif entry.auth_type == "exec_env":
+            hint = "This credential is exec-only; use coffer_exec (or `coffer exec`) with it."
+        else:
+            hint = (
+                f"Unknown auth type '{entry.auth_type}'; HTTP requests require one of: "
+                + ", ".join(HTTP_AUTH_TYPES)
+                + "."
+            )
+        audit.log(
+            "credential.access_denied",
+            alias,
+            "failure",
+            {"reason": "wrong_auth_type", "auth_type": entry.auth_type},
+        )
+        wipe_entry(entry)
+        return error_response(
+            CREDENTIAL_WRONG_TYPE,
+            f"Credential '{alias}' (type '{entry.auth_type}') cannot be used for "
+            f"HTTP requests. {hint}",
+        )
+
     request_headers = dict(headers or {})
     extra_secrets: list[str] = []  # Runtime secrets to scrub (e.g., OAuth2 tokens)
 
