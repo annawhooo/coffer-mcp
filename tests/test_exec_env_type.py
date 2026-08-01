@@ -126,6 +126,32 @@ class TestExecEnvWorksWithVaultExec:
         assert "SECRET_LEN=16" in result["stdout"]
 
 
+class TestReadHiddenLine:
+    """Windows piped-stdin regression: stock getpass ignores a piped stdin
+    and blocks reading the console keyboard. _read_hidden_line must read
+    the pipe directly."""
+
+    def test_piped_stdin_is_read_not_ignored(self, tmp_path):
+        import subprocess
+
+        proc = subprocess.run(
+            [
+                PYTHON,
+                "-c",
+                "import sys; sys.path.insert(0, 'src'); "
+                "from coffer_mcp.cli import _read_hidden_line; "
+                "print('GOT=' + _read_hidden_line('p: '))",
+            ],
+            input="piped-secret\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "GOT=piped-secret" in proc.stdout
+
+
 class TestAddCliPrompts:
     """`coffer add` must not prompt for URL/method allowlists on exec_env."""
 

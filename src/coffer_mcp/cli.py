@@ -38,18 +38,50 @@ from coffer_mcp.store import (
 )
 
 
-def _read_secret(prompt: str = "Secret (password / token / API key): ") -> str:
-    """Read a secret from the terminal, with fallback for Windows paste issues.
+def _read_hidden_line(prompt: str) -> str:
+    """Read one line with no echo, accepting clipboard paste.
 
-    On Windows, getpass uses msvcrt.getwch() which reads raw keystrokes.
-    Ctrl+V paste sends the literal \\x16 control character instead of
-    clipboard content. When this is detected, we fall back to input()
-    which processes paste correctly (but echoes to the terminal).
+    On Windows, getpass.getpass() reads raw keystrokes via msvcrt.getwch(),
+    which bypasses the console's line-input layer entirely -- Ctrl+V arrives
+    as a literal \\x16 control character instead of the clipboard text, so
+    pasting a secret silently fails. Instead, clear ENABLE_ECHO_INPUT with
+    SetConsoleMode and read a normal line: the console's own line editing
+    handles Ctrl+V and right-click paste, and nothing is echoed.
+
+    On Windows with piped/redirected stdin, reads the pipe directly --
+    stock getpass would ignore the pipe and block on the console keyboard.
+    Falls back to getpass.getpass() on non-Windows platforms.
     """
-    value = getpass.getpass(prompt).strip()
+    if sys.platform == "win32":
+        if not sys.stdin.isatty():
+            return sys.stdin.readline().rstrip("\r\n")
+
+        import ctypes
+
+        std_input_handle = -10  # STD_INPUT_HANDLE
+        enable_echo_input = 0x0004  # ENABLE_ECHO_INPUT
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(std_input_handle)
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            click.echo(prompt, nl=False, err=True)
+            kernel32.SetConsoleMode(handle, mode.value & ~enable_echo_input)
+            try:
+                line = sys.stdin.readline()
+            finally:
+                kernel32.SetConsoleMode(handle, mode.value)
+                click.echo(err=True)  # the Enter keypress wasn't echoed either
+            return line.rstrip("\r\n")
+    return getpass.getpass(prompt)
+
+
+def _read_secret(prompt: str = "Secret (password / token / API key): ") -> str:
+    """Read a secret from the terminal, tolerating Windows paste quirks."""
+    value = _read_hidden_line(prompt).strip()
     if value and all(c < " " for c in value):
-        # Got only control characters (e.g. \x16 from Ctrl+V) —
-        # getpass didn't capture the paste.
+        # Got only control characters (e.g. \x16 from Ctrl+V) — the hidden
+        # read didn't capture the paste. Shouldn't happen on the console
+        # path anymore, but kept as a safety net for exotic terminals.
         click.echo(
             "It looks like paste didn't work with hidden input. Retrying with visible input.",
             err=True,
@@ -87,8 +119,8 @@ def init():
     click.echo("This passphrase encrypts all your stored credentials.")
     click.echo()
 
-    passphrase = getpass.getpass("Enter master passphrase: ")
-    confirm = getpass.getpass("Confirm master passphrase: ")
+    passphrase = _read_hidden_line("Enter master passphrase: ")
+    confirm = _read_hidden_line("Confirm master passphrase: ")
 
     if passphrase != confirm:
         click.echo("Error: Passphrases do not match.", err=True)
@@ -494,8 +526,8 @@ def rekey():
     click.echo()
 
     # 2. Get new passphrase
-    new_passphrase = getpass.getpass("New master passphrase: ")
-    confirm = getpass.getpass("Confirm new master passphrase: ")
+    new_passphrase = _read_hidden_line("New master passphrase: ")
+    confirm = _read_hidden_line("Confirm new master passphrase: ")
 
     if new_passphrase != confirm:
         click.echo("Error: Passphrases do not match.", err=True)
@@ -715,8 +747,8 @@ def export_cmd(output_path):
     from coffer_mcp.store.backup import export_vault
 
     store = _get_store()
-    passphrase = getpass.getpass("Backup passphrase: ")
-    confirm = getpass.getpass("Confirm backup passphrase: ")
+    passphrase = _read_hidden_line("Backup passphrase: ")
+    confirm = _read_hidden_line("Confirm backup passphrase: ")
 
     if passphrase != confirm:
         click.echo("Error: Passphrases do not match.", err=True)
@@ -756,7 +788,7 @@ def import_cmd(input_path, overwrite):
     from coffer_mcp.store.backup import import_vault
 
     store = _get_store()
-    passphrase = getpass.getpass("Backup passphrase: ")
+    passphrase = _read_hidden_line("Backup passphrase: ")
 
     result = import_vault(store, passphrase, Path(input_path), overwrite=overwrite)
     if result["status"] == "ok":
