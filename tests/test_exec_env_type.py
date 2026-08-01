@@ -13,7 +13,9 @@ import os
 import sys
 
 import pytest
+from click.testing import CliRunner
 
+from coffer_mcp import cli
 from coffer_mcp.audit.logger import AuditLogger
 from coffer_mcp.errors import CREDENTIAL_WRONG_TYPE
 from coffer_mcp.store.encrypted_store import CredentialEntry, EncryptedStore
@@ -122,3 +124,68 @@ class TestExecEnvWorksWithVaultExec:
         assert result["status"] == "ok"
         assert "USER=user@example.com" in result["stdout"]
         assert "SECRET_LEN=16" in result["stdout"]
+
+
+class TestAddCliPrompts:
+    """`coffer add` must not prompt for URL/method allowlists on exec_env."""
+
+    @pytest.fixture
+    def runner(self, monkeypatch, store, audit):
+        monkeypatch.setattr(cli, "_get_store", lambda: store)
+        monkeypatch.setattr(cli, "_get_audit", lambda: audit)
+        monkeypatch.setattr(cli, "_read_secret", lambda *a, **k: "app-password-123")
+        return CliRunner()
+
+    def _base_args(self, auth_type):
+        return [
+            "add",
+            "--alias",
+            "mailer",
+            "--auth-type",
+            auth_type,
+            "--username",
+            "me@example.com",
+            "--description",
+            "test cred",
+        ]
+
+    def test_exec_env_skips_url_and_method_prompts(self, runner, store):
+        # No input provided: if the URL/method prompts fired, invoke would
+        # fail on EOF. Empty allowlists must be stored.
+        result = runner.invoke(cli.main, self._base_args("exec_env"))
+        assert result.exit_code == 0, result.output
+        entry = store.get("mailer")
+        assert entry.allowed_urls == []
+        assert entry.allowed_methods == []
+
+    def test_exec_env_warns_when_urls_passed_explicitly(self, runner, store):
+        result = runner.invoke(
+            cli.main,
+            self._base_args("exec_env") + ["--allowed-urls", "https://x.example/*"],
+        )
+        assert result.exit_code == 0, result.output
+        assert "ignored for" in result.output
+        assert store.get("mailer").allowed_urls == []
+
+    def test_http_type_flags_still_work(self, runner, store):
+        result = runner.invoke(
+            cli.main,
+            self._base_args("bearer_token")
+            + ["--allowed-urls", "https://api.example.com/*", "--allowed-methods", "GET,POST"],
+        )
+        assert result.exit_code == 0, result.output
+        entry = store.get("mailer")
+        assert entry.allowed_urls == ["https://api.example.com/*"]
+        assert entry.allowed_methods == ["GET", "POST"]
+
+    def test_http_type_still_prompts_interactively(self, runner, store):
+        result = runner.invoke(
+            cli.main,
+            self._base_args("bearer_token"),
+            input="https://api.example.com/*\nGET\n",
+        )
+        assert result.exit_code == 0, result.output
+        assert "Allowed URL patterns" in result.output
+        entry = store.get("mailer")
+        assert entry.allowed_urls == ["https://api.example.com/*"]
+        assert entry.allowed_methods == ["GET"]

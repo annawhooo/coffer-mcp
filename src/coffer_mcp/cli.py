@@ -139,16 +139,16 @@ def init():
 )
 @click.option(
     "--allowed-urls",
-    prompt="Allowed URL patterns (comma-separated, e.g., 'https://api.example.com/*')",
-    default="",
+    default=None,
     help="Comma-separated URL glob patterns this credential may be used against, "
-    "e.g. 'https://api.example.com/*'. For OAuth2 this must also cover the token URL.",
+    "e.g. 'https://api.example.com/*'. For OAuth2 this must also cover the token URL. "
+    "Ignored for exec_env (exec-only, no HTTP).",
 )
 @click.option(
     "--allowed-methods",
-    prompt="Allowed HTTP methods (comma-separated, e.g., 'GET,POST')",
-    default="GET",
-    help="Comma-separated HTTP methods allowed, e.g. 'GET,POST'. Defaults to GET.",
+    default=None,
+    help="Comma-separated HTTP methods allowed, e.g. 'GET,POST'. Defaults to GET. "
+    "Ignored for exec_env (exec-only, no HTTP).",
 )
 @click.option(
     "--expires",
@@ -208,6 +208,31 @@ def add(alias, auth_type, username, description, allowed_urls, allowed_methods, 
         --username 'CLIENT_ID|CLIENT_SECRET' --allowed-urls 'https://uat.onetrust.com/*'
         (then paste the secret: https://uat.onetrust.com/api/access/v1/oauth/token|read)
     """
+    # URL/method allowlists are meaningless for exec_env (the HTTP and
+    # browser tools reject that type outright), so don't prompt for them
+    # and drop any explicitly-passed values rather than storing dead data.
+    if auth_type == "exec_env":
+        if allowed_urls or allowed_methods:
+            click.echo(
+                "Note: --allowed-urls / --allowed-methods are ignored for "
+                "exec_env credentials (exec-only; scope with allow-command).",
+                err=True,
+            )
+        allowed_urls = ""
+        allowed_methods = ""
+    else:
+        if allowed_urls is None:
+            allowed_urls = click.prompt(
+                "Allowed URL patterns (comma-separated, e.g., 'https://api.example.com/*')",
+                default="",
+                show_default=False,
+            )
+        if allowed_methods is None:
+            allowed_methods = click.prompt(
+                "Allowed HTTP methods (comma-separated, e.g., 'GET,POST')",
+                default="GET",
+            )
+
     secret = _read_secret()
 
     if not secret:
