@@ -126,7 +126,9 @@ class AuditLogger:
         Verify the integrity of the entire audit log.
 
         Returns:
-            Tuple of (is_valid, entry_count, message).
+            Tuple of (is_valid, entry_count, message). entry_count is always
+            the total number of entries in the log — the position and nature
+            of any break is described in the message, never in the count.
         """
         entries = self._read_all()
         state_status, state = self._read_state()
@@ -145,19 +147,108 @@ class AuditLogger:
                 return False, 0, "Audit checkpoint file is invalid or tampered"
             return True, 0, "Audit log is empty"
 
+        n = len(entries)
+
+        # Pass 1 — linkage: each entry must point at the stored hash of its
+        # predecessor. Compares stored values only, so the result does not
+        # depend on which HMAC key the entries were written under.
+        linkage_break: int | None = None
         prev_hash = "genesis"
         for i, entry in enumerate(entries):
-            # Check prev_hash linkage
             if entry.get("prev_hash") != prev_hash:
-                return False, i + 1, f"Chain broken at entry {i + 1}: prev_hash mismatch"
+                linkage_break = i
+                break
+            prev_hash = entry.get("hash", "")
 
-            # Recompute and verify hash
-            entry_without_hash = {k: v for k, v in entry.items() if k != "hash"}
-            expected_hash = self._compute_hash(entry_without_hash)
-            if entry.get("hash") != expected_hash:
-                return False, i + 1, f"Chain broken at entry {i + 1}: hash mismatch (tampered)"
+        # Pass 2 — authenticity: recompute each entry's keyed hash. An entry
+        # that fails but matches a bare (unkeyed) SHA-256 was written by a
+        # logger without the HMAC key, which is worth reporting separately
+        # from tampering or a key change.
+        bad_hash: list[int] = []
+        unkeyed = 0
+        for i, entry in enumerate(entries):
+            data = {k: v for k, v in entry.items() if k != "hash"}
+            if entry.get("hash") == self._compute_hash(data):
+                continue
+            if self._hmac_key is not None:
+                canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
+                if entry.get("hash") == hashlib.sha256(canonical.encode("utf-8")).hexdigest():
+                    unkeyed += 1
+            bad_hash.append(i)
 
-            prev_hash = entry["hash"]
+        if linkage_break == 0:
+            return (
+                False,
+                n,
+                (
+                    f"Chain does not start at genesis: the first entry "
+                    f"({entries[0].get('event_id', 'unknown')}) links to an earlier entry "
+                    "that is not in the file — entries before it were rotated or deleted, "
+                    "so the chain cannot be verified from its start"
+                ),
+            )
+
+        if bad_hash and linkage_break is None:
+            if len(bad_hash) == n:
+                if unkeyed == n:
+                    return (
+                        False,
+                        n,
+                        (
+                            f"Chain unverifiable: all {n} entries fail HMAC recomputation "
+                            "(hash mismatch) but carry valid bare SHA-256 hashes — the log "
+                            "was written without an HMAC key, so its authenticity cannot "
+                            "be proven"
+                        ),
+                    )
+                return (
+                    False,
+                    n,
+                    (
+                        f"Chain unverifiable: all {n} entries fail HMAC recomputation "
+                        "(hash mismatch) while the prev_hash linkage is intact — the log "
+                        "was most likely written under a different audit HMAC key (vault "
+                        "rekeyed or re-initialized with a new passphrase), not tampered "
+                        "in place"
+                    ),
+                )
+            if bad_hash == list(range(len(bad_hash))):
+                k = len(bad_hash)
+                note = (
+                    f" ({unkeyed} of them carry bare SHA-256 hashes, written without an HMAC key)"
+                    if unkeyed
+                    else ""
+                )
+                return (
+                    False,
+                    n,
+                    (
+                        f"Chain broken at entries 1-{k}: hash mismatch on the oldest "
+                        f"{k} of {n} entries while entries {k + 1}-{n} verify and "
+                        f"linkage is intact{note} — consistent with an audit HMAC key "
+                        "change partway through the log (vault rekeyed or "
+                        "re-initialized), or modification of the earliest entries"
+                    ),
+                )
+            return (
+                False,
+                n,
+                f"Chain broken at entry {bad_hash[0] + 1}: hash mismatch (tampered)",
+            )
+
+        if linkage_break is not None:
+            # Report whichever defect appears first in the file.
+            if bad_hash and bad_hash[0] < linkage_break:
+                return (
+                    False,
+                    n,
+                    f"Chain broken at entry {bad_hash[0] + 1}: hash mismatch (tampered)",
+                )
+            return (
+                False,
+                n,
+                f"Chain broken at entry {linkage_break + 1}: prev_hash mismatch",
+            )
 
         # Chain is internally consistent — now prove the tail hasn't been
         # truncated by comparing against the checkpoint (RR-H5).
@@ -210,6 +301,62 @@ class AuditLogger:
             entries = [e for e in entries if e.get("alias") == alias]
         return list(reversed(entries[-limit:]))
 
+    def rekey_hmac(self, new_key: bytes | None) -> tuple[bool, str]:
+        """
+        Re-MAC the whole chain under a new HMAC key.
+
+        Called when the master key changes (coffer rekey): entry hashes are
+        keyed by the old master key, so without this step the entire log
+        fails verification under the new key and presents as tampered.
+
+        The chain must verify under the current key first — re-MACing an
+        unverified chain would launder tampering into a freshly valid one.
+        Event content is preserved exactly; only `hash`/`prev_hash` values
+        and the checkpoint are rewritten, atomically. On success this
+        logger instance switches to the new key.
+
+        Returns:
+            Tuple of (success, message).
+        """
+        with self._lock.acquire():
+            is_valid, _, message = self.verify_chain()
+            if not is_valid:
+                return False, f"refusing to re-key audit HMACs: {message}"
+
+            entries = self._read_all()
+            if not entries:
+                self._hmac_key = new_key
+                self._last_hash = "genesis"
+                return True, "audit log is empty; nothing to re-key"
+
+            old_key = self._hmac_key
+            self._hmac_key = new_key
+            try:
+                prev = "genesis"
+                lines = []
+                for entry in entries:
+                    data = {k: v for k, v in entry.items() if k != "hash"}
+                    data["prev_hash"] = prev
+                    data["hash"] = self._compute_hash(data)
+                    prev = data["hash"]
+                    lines.append(json.dumps(data))
+
+                tmp_path = Path(str(self._path) + ".remac.tmp")
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    f.write("".join(line + "\n" for line in lines))
+                secure_file(tmp_path)
+                tmp_path.replace(self._path)
+                secure_file(self._path)
+                self._last_hash = prev
+                # A crash between the two writes leaves an old-key checkpoint
+                # next to a new-key log; verification then reports the
+                # checkpoint invalid rather than silently passing.
+                self._write_state(entries[-1]["event_id"], prev)
+            except BaseException:
+                self._hmac_key = old_key
+                raise
+            return True, f"re-keyed audit HMACs for {len(entries)} entries"
+
     # -- internal helpers ----------------------------------------------------
 
     def _state_mac(self, event_id: str, entry_hash: str) -> str:
@@ -260,25 +407,48 @@ class AuditLogger:
             return "invalid", None
         return "ok", {"event_id": event_id, "hash": entry_hash}
 
-    def _read_last_hash_from_disk(self) -> str:
-        """Read the hash of the last entry from disk. Used at init only."""
+    def _read_last_entry(self) -> dict | None:
+        """Read and parse the last complete JSON line of the log.
+
+        Starts with a 4KB tail window and doubles it until the window
+        provably contains the whole last line (a preceding newline is in
+        view, or the window reaches the start of the file). A fixed window
+        would silently fail on entries longer than the window — e.g. a
+        long agent_reason or argv — and callers falling back to defaults
+        would then restart the chain at "genesis"/evt_000001 mid-file.
+        """
         try:
             with open(self._path, "rb") as f:
-                # Seek to end, then scan backwards for the last newline
                 f.seek(0, 2)
                 size = f.tell()
                 if size == 0:
-                    return "genesis"
-                # Read last 4KB — enough to contain the last JSON line
-                read_size = min(4096, size)
-                f.seek(size - read_size)
-                chunk = f.read().decode("utf-8", errors="replace")
-                lines = chunk.strip().split("\n")
-                if lines:
-                    last = json.loads(lines[-1])
-                    return last.get("hash", "genesis")
-        except (FileNotFoundError, json.JSONDecodeError, KeyError):
-            pass
+                    return None
+                read_size = 4096
+                while True:
+                    start = max(0, size - read_size)
+                    f.seek(start)
+                    chunk = f.read().decode("utf-8", errors="replace")
+                    stripped = chunk.strip()
+                    if not stripped:
+                        return None
+                    lines = stripped.split("\n")
+                    if start == 0 or len(lines) > 1:
+                        try:
+                            entry = json.loads(lines[-1])
+                        except json.JSONDecodeError:
+                            return None
+                        return entry if isinstance(entry, dict) else None
+                    read_size *= 2
+        except (FileNotFoundError, OSError):
+            return None
+
+    def _read_last_hash_from_disk(self) -> str:
+        """Read the hash of the last entry from disk."""
+        last = self._read_last_entry()
+        if last is not None:
+            hash_value = last.get("hash")
+            if isinstance(hash_value, str):
+                return hash_value
         return "genesis"
 
     def _compute_hash(self, data: dict) -> str:
@@ -333,22 +503,13 @@ class AuditLogger:
         ensures monotonicity even if earlier entries are lost to
         truncation, rotation, or corruption.
         """
-        try:
-            with open(self._path, "rb") as f:
-                f.seek(0, 2)
-                size = f.tell()
-                if size == 0:
-                    return 0
-                read_size = min(4096, size)
-                f.seek(size - read_size)
-                chunk = f.read().decode("utf-8", errors="replace")
-                lines = chunk.strip().split("\n")
-                if lines:
-                    last = json.loads(lines[-1])
-                    event_id = last.get("event_id", "")
-                    # event_id format: "evt_000042"
-                    if event_id.startswith("evt_"):
-                        return int(event_id[4:])
-        except (FileNotFoundError, json.JSONDecodeError, KeyError, ValueError):
-            pass
+        last = self._read_last_entry()
+        if last is not None:
+            event_id = last.get("event_id", "")
+            # event_id format: "evt_000042"
+            if isinstance(event_id, str) and event_id.startswith("evt_"):
+                try:
+                    return int(event_id[4:])
+                except ValueError:
+                    pass
         return 0

@@ -488,12 +488,32 @@ def rekey():
         )
         sys.exit(1)
 
-    # 4. Audit the rekey
-    hmac_key = hashlib.sha256(b"coffer-audit-hmac:" + new_key).digest()
-    audit = AuditLogger(hmac_key=hmac_key, source="cli")
-    audit.log("vault.rekeyed", "*", "success", {"credentials_rekeyed": rekeyed})
+    # 4. Re-key the audit chain. Entry hashes are HMAC-keyed by the master
+    # key, so without this every pre-rekey entry fails verification under
+    # the new key and the log falsely presents as tampered.
+    old_audit_key = hashlib.sha256(b"coffer-audit-hmac:" + old_key).digest()
+    new_audit_key = hashlib.sha256(b"coffer-audit-hmac:" + new_key).digest()
+    audit = AuditLogger(hmac_key=old_audit_key, source="cli")
+    remacked, remac_msg = audit.rekey_hmac(new_audit_key)
+    if not remacked:
+        # Chain didn't verify under the old key, so it can't be re-keyed.
+        # Still audit the rekey itself, under the key future writers use.
+        audit = AuditLogger(hmac_key=new_audit_key, source="cli")
+
+    # 5. Audit the rekey
+    audit.log(
+        "vault.rekeyed",
+        "*",
+        "success",
+        {"credentials_rekeyed": rekeyed, "audit_chain_rekeyed": remacked},
+    )
 
     click.echo(f"Successfully re-encrypted {rekeyed} credential(s) with new key.")
+    if remacked:
+        click.echo("Audit log HMAC chain re-keyed to the new master key.")
+    else:
+        click.echo(f"WARNING: audit chain not re-keyed: {remac_msg}", err=True)
+        click.echo("Run 'coffer audit' to inspect the chain.", err=True)
     click.echo(f"New key fingerprint: {new_key[:4].hex()}...")
 
 
