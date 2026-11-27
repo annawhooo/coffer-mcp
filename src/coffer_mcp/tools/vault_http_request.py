@@ -147,6 +147,11 @@ async def vault_http_request(
 
         encoded = base64.b64encode(f"{entry.username}:{entry.secret}".encode()).decode()
         request_headers["Authorization"] = f"Basic {encoded}"
+        # The entry is wiped in 5b, before the response is sanitized, so
+        # sanitize_response() can no longer rebuild this token from
+        # entry.username / entry.secret. Register the token that actually
+        # goes on the wire so an echoed Authorization header is scrubbed.
+        extra_secrets.append(encoded)
     elif entry.auth_type == "oauth2_client_credentials":
         from coffer_mcp.tools.oauth2 import get_cached_token
 
