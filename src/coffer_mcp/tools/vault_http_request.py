@@ -141,7 +141,12 @@ async def vault_http_request(
     extra_secrets: list[str] = []  # Runtime secrets to scrub (e.g., OAuth2 tokens)
 
     if entry.auth_type == "bearer_token":
-        request_headers["Authorization"] = f"Bearer {entry.secret.strip()}"
+        bearer_token = entry.secret.strip()
+        request_headers["Authorization"] = f"Bearer {bearer_token}"
+        # The stripped token is what goes on the wire. If the stored secret
+        # has surrounding whitespace, scrubbing entry.secret alone would
+        # not match an echoed token, so register the wire value too.
+        extra_secrets.append(bearer_token)
     elif entry.auth_type == "basic_auth":
         import base64
 
@@ -194,7 +199,12 @@ async def vault_http_request(
                     HEADER_BLOCKED,
                     f"Header '{header_name.strip()}' is blocked for security reasons.",
                 )
-            request_headers[safe_name] = header_value.strip()
+            api_key_value = header_value.strip()
+            request_headers[safe_name] = api_key_value
+            # Only the value goes on the wire, while entry.secret is the
+            # whole "HeaderName: value" string. Register the wire value so
+            # an echoed header is scrubbed.
+            extra_secrets.append(api_key_value)
         else:
             request_headers["X-API-Key"] = entry.secret
 
