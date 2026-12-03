@@ -230,6 +230,88 @@ class TestVaultExec:
         assert result["code"] == "CREDENTIAL_NOT_FOUND"
 
 
+class TestChildEnvironment:
+    """The child gets the one credential it was granted, not the vault's master key.
+
+    When the master key is supplied through the COFFER_MASTER_KEY environment
+    variable (see store/keychain.py), that variable is part of the server's own
+    environment. The child's environment is built from a copy of it, so the
+    variable must be removed from the copy before the child is started.
+    """
+
+    MASTER_KEY = "master-passphrase-for-the-whole-vault"
+
+    @pytest.fixture
+    def report_env_script(self, tmp_path):
+        """Child script that reports, as JSON, what it can see in its environment."""
+        script = tmp_path / "child_report_env.py"
+        script.write_text(
+            "import json\n"
+            "import os\n"
+            "print(json.dumps({\n"
+            "    'has_master_key': 'COFFER_MASTER_KEY' in os.environ,\n"
+            "    'passthrough': os.environ.get('EXEC_CHILD_PASSTHROUGH'),\n"
+            "    'username': os.environ.get('COFFER_USERNAME'),\n"
+            "    'secret_len': len(os.environ.get('COFFER_SECRET', '')),\n"
+            "}))\n",
+            encoding="utf-8",
+        )
+        return str(script)
+
+    async def _run(self, store, audit, script):
+        _add_cred(store, secret="s3cret-value-123")
+        store.add_allowed_command("exec-cred", [PYTHON, script])
+        result = await vault_exec(store, audit, "exec-cred", [PYTHON, script])
+        assert result["status"] == "ok"
+        assert result["exit_code"] == 0
+        return result
+
+    async def test_master_key_not_passed_to_child(
+        self, store, audit, report_env_script, monkeypatch
+    ):
+        monkeypatch.setenv("COFFER_MASTER_KEY", self.MASTER_KEY)
+
+        result = await self._run(store, audit, report_env_script)
+
+        assert json.loads(result["stdout"])["has_master_key"] is False
+        assert self.MASTER_KEY not in result["stdout"]
+        assert self.MASTER_KEY not in result["stderr"]
+
+    async def test_server_environment_not_modified(
+        self, store, audit, report_env_script, monkeypatch
+    ):
+        """Only the child's copy is changed; the server still needs the variable."""
+        monkeypatch.setenv("COFFER_MASTER_KEY", self.MASTER_KEY)
+
+        await self._run(store, audit, report_env_script)
+
+        assert os.environ["COFFER_MASTER_KEY"] == self.MASTER_KEY
+
+    async def test_rest_of_environment_still_inherited(
+        self, store, audit, report_env_script, monkeypatch
+    ):
+        """Removing the master key must not turn into a stripped-down environment."""
+        monkeypatch.setenv("COFFER_MASTER_KEY", self.MASTER_KEY)
+        monkeypatch.setenv("EXEC_CHILD_PASSTHROUGH", "visible")
+
+        result = await self._run(store, audit, report_env_script)
+
+        seen = json.loads(result["stdout"])
+        assert seen["passthrough"] == "visible"
+        assert seen["username"] == "user@example.com"
+        assert seen["secret_len"] == len("s3cret-value-123")
+
+    async def test_runs_when_master_key_variable_is_absent(
+        self, store, audit, report_env_script, monkeypatch
+    ):
+        """Keyring and key-file setups have no such variable; that must not be an error."""
+        monkeypatch.delenv("COFFER_MASTER_KEY", raising=False)
+
+        result = await self._run(store, audit, report_env_script)
+
+        assert json.loads(result["stdout"])["has_master_key"] is False
+
+
 class TestServerTool:
     @pytest.fixture
     def server(self, monkeypatch, tmp_path):

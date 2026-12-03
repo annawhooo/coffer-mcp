@@ -43,6 +43,12 @@ from coffer_mcp.store import EncryptedStore
 ENV_USERNAME = "COFFER_USERNAME"
 ENV_SECRET = "COFFER_SECRET"
 
+# Environment variables the server reads its own secrets from. They are
+# removed from the child's environment: a child is granted one credential
+# and must not also receive the key that unlocks the whole vault.
+# COFFER_MASTER_KEY is read by store/keychain.py:get_master_key().
+SERVER_ONLY_ENV = ("COFFER_MASTER_KEY",)
+
 DEFAULT_TIMEOUT_S = 300
 MAX_TIMEOUT_S = 3600
 MAX_OUTPUT_CHARS = 20_000
@@ -122,6 +128,8 @@ async def vault_exec(
     # 4. Build child environment. The secret exists only in the child's
     # env and in `secret` (kept for output scrubbing, deleted after).
     env = os.environ.copy()
+    for server_only_name in SERVER_ONLY_ENV:
+        env.pop(server_only_name, None)
     env[ENV_USERNAME] = entry.username
     env[ENV_SECRET] = entry.secret
     cwd = match.get("cwd") or None
